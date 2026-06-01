@@ -1,0 +1,1086 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{placeins}
+\usepackage{float}
+\usepackage{tikz}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{seqsplit}
+\usetikzlibrary{arrows.meta,positioning,fit}
+
+\hypersetup{
+  colorlinks=true,
+  hypertexnames=false,
+  linkcolor=blue,
+  citecolor=blue,
+  urlcolor=blue
+}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{invariant}{Invariant}
+\newtheorem{assumption}{Assumption}
+\newcommand{\codepath}[1]{\nolinkurl{#1}}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\title{Policy-Constrained Financial Execution for Autonomous Agents}
+\author{
+Abiola Adeshina\\
+OmniRexflora Labs\\
+\texttt{abiorh@omnirexfloralabs.com}
+}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+An agent that can pay for an API call has crossed an important line. It is no
+longer only choosing a tool. It is exercising financial authority. Existing
+payment rails and payment APIs make it possible for software to move value, but
+they do not answer the buyer-side question that matters before money moves:
+should this agent be allowed to pay this recipient, this amount, on this route,
+under this policy, right now? This paper defines \emph{policy-constrained
+financial execution}: a buyer-side control model that separates agent payment
+requests from payment-execution authority. The model evaluates
+operator-defined policy through a controlled path before execution, with
+explicit payment intent state, authorization binding, budget reservation,
+deterministic retry identity, trust-gated decisions, conservative handling of
+ambiguous external outcomes, and local audit reconstruction. OmniClaw is used
+as the implementation artifact. The recorded evidence exercises configured
+policy and guard checks, hash-based message authentication code
+(HMAC)-bound authorization snapshots, terminal-state enforcement, memory and
+Redis reservation behavior under tested concurrency workloads, trust-policy
+decisions, unknown-outcome replay blocking in the tested intent path, and local
+audit reconstruction. The evidence is bounded: it does not prove exactly-once
+external payment effects, universal payment finality, external payment-service
+correctness, regulatory compliance, deployment-wide crash safety, or
+independently tamper-evident audit storage.
+\end{abstract}
+
+\section{Introduction}
+
+The easiest way to make an agent pay is also the dangerous way: give it a wallet
+key, a payment credential, or a tool that can spend, then hope the surrounding
+prompt and application code keep it inside bounds. That is a weak authority
+model for high-impact financial side effects. Prompt injection, tool misuse,
+dependency compromise, stale policy, concurrent workers, retry storms, and
+low-trust counterparties can turn ordinary automation failures into financial
+loss.
+
+The hard part is not only making the payment go through. The hard part is
+deciding whether the payment should be allowed before it goes through. The
+operator needs useful autonomy, but not unrestricted financial authority inside
+the agent runtime. A buyer-side control layer has to answer concrete questions:
+Does this request fit the current policy? Is the amount still the approved
+amount? Is the recipient allowed? Is there budget left if other workers are
+spending at the same time? Is this route permitted? Is the counterparty trusted
+enough for automatic execution? If the provider times out, is a retry safe? Can
+the operator reconstruct later why the payment was attempted?
+
+This paper gives that missing layer a formal shape. We call it a Financial
+Policy Control Layer (FPCL): a buyer-side layer between the agent runtime and
+external payment rails. The agent can request an economic action. The FPCL
+decides whether controlled execution is allowed, records the decision, reserves
+budget when needed, binds authorization to covered parameters, handles ambiguous
+external outcomes conservatively, and preserves the audit trail.
+
+The FPCL is deliberately external to the agent runtime. A compromised
+agent cannot modify, bypass, or disable the control layer because it does
+not own it. The agent has access to one surface: a payment API that sends
+an intent and receives a structured response. Policy configuration, guard
+chains, trust settings, wallet credentials, and the ledger all live on the
+server the agent cannot touch. This separation is the basis on which
+the safety properties depend. It is not an implementation detail.
+It is the foundation of the paper's security argument.
+
+The policy layer is predefined and immutable to the agent runtime. The
+agent cannot read, modify, or negotiate policy during execution. Policy is
+evaluated against frozen operator configuration without the agent's awareness
+or participation. The agent sends an intent
+and receives a structured response: approval, blocking, hold, or escalation
+according to policy. In common automatic approval or block cases, no human
+intervention is required. The agent remains autonomous inside the operator's
+enforced financial boundaries.
+
+The paper makes four contributions:
+\begin{enumerate}[leftmargin=*]
+  \item It defines the buyer-side autonomous payment-control problem as a
+  systems and security problem, distinct from the existence of any particular
+  payment rail.
+  \item It specifies a Financial Policy Control Layer with explicit actors,
+  boundaries, state, requirements, and safety invariants.
+  \item It maps the architecture to OmniClaw as a reference implementation
+  artifact.
+  \item It evaluates the artifact through focused tests, deterministic benchmark scenarios, and
+  failure-injection scenarios while stating limitations explicitly.
+\end{enumerate}
+
+The boundary is deliberate. This paper evaluates the initiating agent's
+financial-control path. It does not verify external payment-rail correctness,
+external service behavior, universal settlement finality, legal compliance, or
+every possible agentic-commerce workflow.
+
+\section{Problem Statement}
+
+Let an \emph{agent buyer} be an autonomous software actor that requests an
+economic action on behalf of an operator. The operator defines policy over spend
+limits, allowed recipients, route permissions, approval thresholds, trust
+signals, operation classes, and audit requirements. A \emph{payment rail} is an
+external mechanism that can move value or satisfy a paid request, such as a
+direct transfer, x402-compatible payment, Gateway-backed payment, wallet
+transfer, or payment processor. Gateway-backed payment refers here to the
+artifact's supported route for payments using Circle Gateway balance
+infrastructure.
+
+The goal is conceptually simple: let the agent ask to pay, but do not let the
+agent spend just because it asked. The layer should let the agent request
+payment-mediated actions, but require policy and state checks before execution.
+
+The control decision is not a single yes-or-no check. A payment request carries
+parameters, state, budget effects, trust context, external route constraints,
+retry behavior, and audit obligations. Several failure modes interact: a
+compromised or misdirected agent may request payments outside operator intent;
+payment parameters may change between approval and execution; concurrent workers
+may individually pass budget checks while collectively exceeding the intended
+budget; policy may change after an approval but before execution; a payment
+attempt may return an ambiguous outcome; a counterparty may be unknown,
+blocklisted, low reputation, or missing required attestations; and audit records
+may be insufficient to reconstruct why funds moved.
+
+The research question is: what buyer-side control layer is needed before an
+autonomous agent can initiate payment through explicit policy, budget, trust,
+retry, and audit controls?
+
+\section{Scope and System Boundary}
+
+The paper is about buyer-side authority control for autonomous-agent payments.
+It studies the control layer that sits before payment execution and governs
+whether an agent-requested payment may proceed.
+
+In scope are separation of agent request authority from payment-execution
+authority, pre-execution policy evaluation, intent-bound authorization, explicit
+payment-intent lifecycle state, budget reservation and locking under tested
+concurrency workloads, idempotent retry identity, counterparty trust signals as
+buyer-side policy inputs, route-aware buyer execution in the artifact, external
+outcome uncertainty in the tested intent path, local audit reconstruction, and
+mapping to the OmniClaw artifact.
+
+Out of scope are external payment-rail correctness, external service behavior,
+universal payment finality across all rails, replacement of payment processors,
+complete legal or regulatory compliance, and a complete solution to all agentic
+commerce.
+
+This boundary keeps the paper from proving the wrong thing. OmniClaw is
+evaluated as a buyer-side control artifact. External rails and paid endpoints
+are systems the buyer calls into, not systems the paper claims to verify.
+
+\section{Threat and Failure Model}
+
+The threat model treats the agent runtime as useful but not fully trusted. The
+agent may be affected by prompt injection, tool misuse, dependency compromise,
+or other runtime failures. The architecture therefore avoids giving the agent
+unrestricted payment-execution authority through direct access to spend-capable
+credentials outside the controlled path.
+
+The paper considers compromised or misdirected agent runtimes, direct wallet or
+payment authority outside policy, amount/recipient/route/execution-parameter or
+policy-snapshot tampering after approval, stale policy, concurrent overspend,
+reservation corruption, retry storms, ambiguous external outcomes, adversarial
+or low-trust counterparties, and weak auditability.
+
+\begin{assumption}[Controlled path and configuration]
+The evaluated safety properties apply to payment execution that goes through
+the Financial Policy Control Layer with the relevant policy, guard, route,
+recipient, budget, and trust checks configured for the deployment or experiment.
+\end{assumption}
+
+\begin{assumption}[Storage and locking]
+Reservation-safety claims assume that reservation updates for a budget scope are
+linearizable or otherwise serialized. Lifecycle-safety claims assume that state
+transitions are mediated by the lifecycle validator. Audit-reconstruction claims
+assume that audit records are durably written before or during the corresponding
+controlled state transition. Lock expiry and crash recovery are not evaluated as
+deployment-wide guarantees in this paper.
+\end{assumption}
+
+\begin{assumption}[Credential and authorization-secret custody]
+The compromised agent runtime does not hold direct spend-capable credentials,
+policy-admin credentials, or local authorization-binding secrets that allow it
+to bypass the controlled path.
+\end{assumption}
+
+\begin{assumption}[External payment uncertainty]
+External payment rails may delay, fail, timeout, or return ambiguous status. The
+architecture does not assume exactly-once message delivery or exactly-once
+external payment effects.
+\end{assumption}
+
+\section{Design Requirements}
+
+A buyer-side Financial Policy Control Layer should satisfy the following
+requirements:
+
+\begin{description}[leftmargin=*,style=nextline]
+  \item[R1. Bounded Authority.] An agent should not be able to cause controlled
+  payment execution outside the operator-defined policy envelope.
+  \item[R2. Pre-Execution Policy.] Policy, route, budget, recipient, and trust
+  checks should occur before controlled execution.
+  \item[R3. Intent Binding.] Execution authorization should bind to the approved
+  payment parameters and reject tampering before confirmation.
+  \item[R4. Explicit Lifecycle.] Payment intents should have explicit states and
+  legal transitions.
+  \item[R5. Terminal State Safety.] Terminal intent states should not transition
+  back to executable states.
+  \item[R6. Reservation Safety.] Approved and in-flight spend should not exceed
+  the configured budget under the stated reservation assumptions.
+  \item[R7. Fail-Closed Reservation Integrity.] Corrupt reservation state should
+  not be silently treated as available spend.
+  \item[R8. Retry Discipline.] Equivalent payment operations should reuse stable
+  business identity rather than generating unrelated payment attempts on each
+  retry.
+  \item[R9. Unknown Outcome Handling.] Ambiguous external payment outcomes
+  should not cause blind immediate replay through the controlled intent path.
+  \item[R10. Trust-Gated Execution.] Counterparty trust signals should affect
+  automatic payment decisions according to buyer policy.
+  \item[R11. Audit Reconstruction.] The system should preserve enough records to
+  reconstruct the buyer-side authorization chain after the fact.
+\end{description}
+
+\section{Financial Policy Control Layer}
+
+The FPCL sits between the agent runtime and external payment rails. The agent
+can construct or request a payment intent, but it cannot complete controlled
+execution by itself. The FPCL evaluates the relevant policy envelope and binds
+authorization to the covered approved parameters. In the current artifact
+evidence, this directly includes amount tampering, execution-parameter
+tampering, and policy snapshot mismatch checks.
+
+The architecture consists of an agent runtime, policy engine, guard manager,
+reservation service, intent service, payment router, trust gate, and ledger/audit
+layer. The agent runtime creates payment requests but does not hold unrestricted
+payment-execution authority in the controlled path. The policy engine evaluates
+operator-defined policy over amount, recipient, route, trust, approval, budget,
+and operation-class constraints. The guard manager applies buyer-side budget,
+recipient, route, and approval checks. The reservation service holds spend
+capacity for approved or in-flight payment attempts under concurrency
+assumptions. The intent service stores lifecycle state and enforces legal
+transitions. The payment router selects configured external payment routes. The
+trust gate evaluates counterparty identity, reputation, allowlist, blocklist,
+attestation, and high-value rules when configured. The ledger and audit layer
+records intent, decision, reservation, attempt, external outcome, and final
+local state.
+
+The FPCL is not an external payment rail. It is a buyer-side authority-control
+layer that determines whether a requested payment may proceed and what evidence
+must be retained around that decision.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=9mm and 12mm,
+  box/.style={draw, rounded corners=1.5pt, align=center, inner sep=5pt, font=\small},
+  core/.style={box, fill=blue!6, minimum width=28mm},
+  guard/.style={box, fill=green!7, minimum width=25mm},
+  ext/.style={box, fill=gray!10, minimum width=30mm},
+  arrow/.style={-{Latex[length=2mm]}, thick}
+]
+\node[box, fill=orange!10, minimum width=32mm] (agent) {Agent runtime\\requests economic action};
+\node[core, right=of agent] (intent) {Intent service\\explicit lifecycle};
+\node[core, right=of intent] (auth) {Authorization\\parameter binding};
+\node[guard, below=of intent] (policy) {Policy engine\\operator envelope};
+\node[guard, left=of policy] (guards) {Guard manager\\budget/recipient/route};
+\node[guard, right=of policy] (trust) {Trust gate\\counterparty policy};
+\node[core, below=of policy] (reserve) {Reservation service\\held spend capacity};
+\node[core, right=of reserve] (audit) {Ledger/audit\\decision and outcome};
+\node[core, right=of auth] (router) {Payment router\\selected route};
+\node[ext, right=of router] (rails) {External payment rails\\direct transfer / x402 / Gateway};
+
+\draw[arrow] (agent) -- node[above, font=\scriptsize]{request} (intent);
+\draw[arrow] (intent) -- (auth);
+\draw[arrow] (auth) -- (router);
+\draw[arrow] (router) -- (rails);
+\draw[arrow] (intent) -- (policy);
+\draw[arrow] (policy) -- (guards);
+\draw[arrow] (policy) -- (trust);
+\draw[arrow] (policy) -- (reserve);
+\draw[arrow] (reserve) -- (audit);
+\draw[arrow] (router) |- (audit);
+\draw[arrow] (audit) -- node[below, font=\scriptsize]{records} (reserve);
+\node[draw, dashed, rounded corners=2pt, fit=(intent)(auth)(policy)(guards)(trust)(reserve)(audit)(router),
+  inner sep=7pt, label={[font=\small]above:Financial Policy Control Layer}] {};
+\end{tikzpicture}
+}
+\caption{Buyer-side Financial Policy Control Layer. The agent requests an
+economic action, but controlled execution passes through policy, authorization,
+reservation, trust, routing, and audit components before calling external
+payment rails.}
+\label{fig:architecture}
+\end{figure*}
+
+\section{Formal Model and Safety Invariants}
+
+Let $I$ be a payment intent, $P$ an operator policy envelope, $R(I)$ the
+reservation associated with $I$, $T(c)$ the trust verdict for counterparty $c$,
+$Auth(I)$ the execution authorization bound to $I$, $Exec(I)$ an attempted
+execution, and $Audit(I)$ the audit records associated with $I$.
+
+A payment intent contains at least wallet, recipient, amount, currency,
+operation class or metadata, route metadata, policy snapshot, authorization
+metadata, and lifecycle state. A policy envelope constrains one or more of
+amount, recipient, category, time window, velocity, trust verdict, approval
+path, and payment route.
+
+\begin{invariant}[Bounded Authority]
+Within the controlled path, an agent buyer cannot cause payment execution
+outside the operator-defined policy envelope if the agent lacks direct payment
+credentials and all payment execution paths pass through the FPCL.
+\end{invariant}
+
+\begin{invariant}[Pre-Execution Policy]
+A request may proceed to controlled execution only if it passes the configured
+policy, guard, balance, recipient, route, and trust checks. Requests that do
+not pass must be held, blocked, or routed to explicit approval according to
+policy.
+\end{invariant}
+
+\begin{invariant}[Intent Binding]
+Execution authorization must be bound to the intent parameters covered by the
+authorization snapshot. Current artifact evidence directly tests amount
+tampering, execution-parameter tampering, and policy-snapshot mismatch.
+\end{invariant}
+
+\begin{invariant}[Terminal State Safety]
+If an intent is in a terminal state, the lifecycle validator rejects transitions
+from that state into executable or pre-execution states. Self-transitions may be
+accepted as idempotent no-ops.
+\end{invariant}
+
+\begin{invariant}[Reservation Safety]
+For a budget scope $w$ with configured budget $B(w)$, committed spend $C(w)$,
+and held or in-flight reserved spend $H(w)$, approved plus in-flight spend does
+not exceed $B(w)$ under the reservation-store atomicity assumptions and
+non-negative normalized amounts.
+\end{invariant}
+
+\begin{invariant}[Idempotent Retry Discipline]
+Equivalent retries for a covered intent identity reuse a deterministic operation
+identity rather than producing unrelated payment attempts in the controlled
+path.
+\end{invariant}
+
+\begin{invariant}[Audit Reconstruction]
+For a controlled payment attempt, the system retains enough buyer-side records
+to reconstruct the agent request, policy decision, authorization, reservation,
+execution attempt, external outcome, and local final state.
+\end{invariant}
+
+These invariants are conditional on the assumptions above. Tests and benchmarks
+exercise the artifact under specific conditions; they are not presented as
+mathematical proof of every possible deployment.
+
+\begin{theorem}[Bounded controlled execution]
+Under Assumptions 1 and 3, if all spend-capable controlled execution paths pass
+through the FPCL and any configured pre-execution policy, guard, route, budget,
+recipient, or trust check does not approve intent $I$ for automatic execution,
+then the agent runtime cannot cause controlled payment execution for $I$ through
+the FPCL.
+\end{theorem}
+
+\begin{proof}[Proof sketch]
+The agent runtime can request an intent but does not hold direct
+payment-execution authority in the controlled path. Controlled execution is
+guarded by policy, guard, route, budget, and trust checks before the router is
+called. If the configured policy does not approve $I$ for automatic execution,
+or if a configured guard, route, budget, recipient, or trust check blocks or
+holds it, then the controlled path reaches a hold, block, or escalation decision
+rather than an execution authorization. The conclusion is only about controlled
+execution through the FPCL; bypass credentials are outside the theorem.
+\end{proof}
+
+\noindent\textbf{Artifact evidence and boundary.} OmniClaw exercises this path
+through the buyer client, policy engine, guard chain, and route policy tests.
+The benchmark and test evidence supports the artifact behavior under tested
+configuration; the claim is not made for deployments that expose direct
+spend-capable credentials to the agent runtime.
+
+\begin{theorem}[Authorization binding]
+Under Assumption 3, if $Auth(I)$ is computed over covered intent parameters and
+the artifact verifies $Auth(I)$ before confirmation, then changing a covered
+amount, execution parameter, or policy snapshot after authorization prevents
+confirmation in the controlled path.
+\end{theorem}
+
+\begin{proof}[Proof sketch]
+The authorization snapshot commits to the covered parameters. Confirmation
+recomputes or verifies the binding against the current intent data. A modified
+covered field changes the verified payload and therefore fails the check before
+controlled execution can proceed.
+\end{proof}
+
+\noindent\textbf{Artifact evidence and boundary.} The recorded evidence
+includes tests for amount tampering, execution-parameter tampering, and
+policy-snapshot mismatch. This is local authorization binding, not a
+cross-service token.
+
+\begin{theorem}[Reservation safety under atomic reserve]
+For a budget scope $w$, assume non-negative normalized amounts and a reservation
+store whose reserve operation atomically checks $C(w)+H(w)+a \le B(w)$ before
+adding hold $a$ to $H(w)$. Then approved plus held or in-flight spend in the
+controlled reservation path cannot exceed $B(w)$.
+\end{theorem}
+
+\begin{proof}[Proof sketch]
+The only operation that increases held capacity first checks the resulting total
+against the configured budget under the store's atomicity guarantee. If the
+check fails, no hold is added. If the check succeeds, the new total is bounded
+by $B(w)$. By induction over reserve operations, the controlled reservation
+state remains within the budget bound.
+\end{proof}
+
+\noindent\textbf{Artifact evidence and boundary.} The concurrency benchmark
+compares a synthetic check-only baseline with OmniClaw memory and Redis
+reservation paths. The benchmark supports the tested artifact behavior under a
+single-process asyncio workload; the theorem depends on the stated atomicity
+assumption and is not a distributed crash-recovery theorem.
+
+\begin{theorem}[Terminal state safety]
+If the lifecycle validator rejects every transition from terminal states into
+executable or pre-execution states, then a terminal intent cannot re-enter an
+executable state through the validator.
+\end{theorem}
+
+\begin{proof}[Proof sketch]
+The statement follows directly from the transition relation enforced by the
+validator. Any requested transition out of a terminal state is checked against
+the allowed relation before state mutation. Since executable and pre-execution
+targets are absent from that relation, the mutation is rejected.
+\end{proof}
+
+\noindent\textbf{Artifact evidence and boundary.} Lifecycle enumeration covers
+the recorded state-pair matrix and observes zero accepted
+terminal-to-executable transitions. This does not prove any external rail's
+final state is irreversible.
+
+\begin{theorem}[No blind replay after ambiguous outcome]
+If an attempted payment for intent $I$ returns an ambiguous external outcome and
+the intent state moves to an external outcome-check state that blocks immediate
+re-execution, then a blind retry through the same controlled intent path cannot
+create a second router attempt before local resolution.
+\end{theorem}
+
+\begin{proof}[Proof sketch]
+The ambiguous outcome changes the local intent state before the retry is
+accepted. The controlled path checks lifecycle state before routing. Because the
+external outcome-check state is not directly executable, the retry is rejected
+or held for resolution rather than routed again.
+\end{proof}
+
+\noindent\textbf{Artifact evidence and boundary.} The unknown-outcome benchmark
+and failure-injection scenarios exercise this behavior with mocked provider
+ambiguity. This reduces blind replay risk in the tested path; it does not prove
+exactly-once external payment effects.
+
+\section{Implementation Artifact}
+
+OmniClaw is the reference implementation artifact. The artifact evaluated here
+is OmniClaw 0.0.8, distributed as \texttt{omniclaw==0.0.8} on PyPI. The
+recorded full artifact test suite passed with \texttt{702 passed in
+89.48s}. The recorded focused buyer-side evidence suite passed with
+\texttt{138 passed in 31.92s}.
+
+The artifact maps to the architecture through buyer SDK and controlled client
+paths, guard and policy components, hash-based message authentication code
+(HMAC)-bound authorization snapshots, explicit intent lifecycle and
+state-transition enforcement, memory and Redis reservation stores, wallet
+locking paths, route-aware execution across Circle direct transfer, x402 exact,
+and x402 Gateway paths, trust-gate policy evaluation, and ledger/audit records
+for buyer-side reconstruction.
+
+Table~\ref{tab:implementation-map} gives the direct implementation mapping used
+by the evidence package.
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{@{}P{0.18\linewidth}P{0.29\linewidth}P{0.25\linewidth}P{0.14\linewidth}@{}}
+\toprule
+FPCL concept & OmniClaw artifact surface & Evidence used here & Boundary \\
+\midrule
+Controlled client path & buyer SDK, client confirmation, payment router &
+buyer payment-control and route-selection tests &
+Only controlled-path behavior. \\
+Policy and guards & policy engine, guard manager, route and budget checks &
+agent policy runtime tests; focused evidence suite &
+Requires configured policy. \\
+Authorization binding & Hash-based message authentication code snapshot over
+covered fields &
+tamper tests for amount, execution parameters, and policy snapshot &
+Local binding, not cross-service signing. \\
+Reservation safety & memory and Redis reservation stores, wallet locking &
+concurrency benchmark; reservation integrity tests &
+Not distributed crash recovery. \\
+Lifecycle safety & intent service and transition validator & lifecycle
+enumeration raw record & Internal lifecycle only. \\
+Trust-gated execution & trust policy and trust gate & trust matrix benchmark;
+trust gate tests & Trust inputs may be wrong. \\
+Outcome uncertainty & external outcome-check state and replay block & unknown
+outcome and failure-injection raw records & Not exactly-once external effects. \\
+Audit reconstruction & ledger and audit records with local hash verification &
+audit reconstruction benchmark & Not independently tamper-evident storage. \\
+\bottomrule
+\end{tabular}
+\caption{Implementation mapping from FPCL concepts to OmniClaw artifact
+surfaces and bounded evidence.}
+\label{tab:implementation-map}
+\end{table*}
+
+\subsection{Authorization Binding}
+
+Authorization binding is enforced before confirmation. In the artifact, a local
+authorization snapshot is computed over covered intent parameters: wallet,
+recipient, amount, currency, operation class or purpose metadata, selected route
+metadata, expiration, and the policy snapshot used for the approval decision.
+The binding is stored with the intent and verified again before controlled
+execution can continue. If the current intent no longer matches the covered
+authorization payload, confirmation fails before the router is called.
+
+Under the credential-custody assumption, the authorization secret is held by
+the controlled buyer-side runtime, not by the agent runtime. This is why amount
+changes, execution-parameter changes, and policy-snapshot changes are treated
+as tampering rather than late edits. The recorded tests cover those cases
+directly. The mechanism is a local integrity check for the controlled path; it
+is not a cross-service authorization token and does not by itself prove
+external payment finality or exactly-once external payment effects.
+
+Unknown external outcomes are handled conservatively. When the payment provider
+path returns an ambiguous result in the tested intent flow, the intent moves to
+the artifact's external outcome-check state. Immediate replay through the same
+controlled path is blocked until the local state is resolved.
+
+The separation between the agent-facing CLI surface and the Financial
+Policy Engine is demonstrated concretely through the OmniClaw CLI
+skill~\cite{clawhub2026}. The skill states that the agent does not control
+the private key; the Financial Policy Engine enforces policy and signs
+allowed actions. The CLI surface exposes only \texttt{omniclaw-cli pay};
+policy editing, wallet provisioning, allowlists, guard-chain administration,
+and Financial Policy Engine management remain server-side and outside the
+agent~CLI. This published skill is operational evidence for the paper's
+architectural separation.
+
+Audit reconstruction is local and buyer-side. The artifact records the agent
+request, decision, reservation, execution attempt, external outcome, ledger
+linkage, and final local state. The benchmark verifies local hash linkage and
+tamper detection, but the paper does not claim append-only storage, external
+anchoring, or independent tamper evidence.
+
+Implementation evidence is described in the claim/evidence matrix and evidence
+appendix. The paper does not treat product documentation alone as scientific
+evidence; product code, tests, benchmark records, and limitations are mapped
+claim by claim.
+
+\clearpage
+
+\section{Evaluation}
+
+The evaluation asks practical buyer-side questions: does the artifact enforce
+the intended controls under the tested workloads and failure cases, what local
+costs does it add, and where does the evidence stop?
+
+The evaluation is organized around eight research questions:
+
+\begin{description}[leftmargin=*,style=nextline]
+  \item[RQ1. Concurrency.] Does reservation-based control prevent budget
+  overspend under concurrent payment attempts in the tested workload?
+  \item[RQ2. Idempotency.] Does deterministic operation identity prevent
+  duplicate local submissions to a simulated provider for equivalent retries?
+  \item[RQ3. Lifecycle.] Does the lifecycle validator prevent terminal-state
+  rollback?
+  \item[RQ4. Trust.] Do trust-policy inputs alter automatic payment outcomes as
+  expected under controlled local inputs?
+  \item[RQ5. Outcome uncertainty.] Does the controlled path block blind replay
+  after ambiguous provider results in the tested intent flow?
+  \item[RQ6. Audit.] Can buyer-side authorization be reconstructed from local
+  records in the tested trace?
+  \item[RQ7. Overhead.] What local latency does the control layer add on the
+  recorded machine?
+  \item[RQ8. Failure injection.] Under selected local corruptions and injected
+  failures, does the artifact move toward unresolved, blocked, or manual
+  recovery states rather than silent unsafe continuation?
+\end{description}
+\FloatBarrier
+
+Tables~\ref{tab:experimental-setup} and~\ref{tab:evaluation-summary} summarize
+the workloads, oracles, evidence set, and scope limits.
+
+\subsection{Experimental Setup}
+
+All benchmark records are kept in the public benchmark package under
+\path{benchmarks/results/raw/}. The evaluated implementation artifact is
+\texttt{omniclaw==0.0.8}, installed from PyPI~\cite{omniclaw008}. The benchmark
+bundle is published separately~\cite{fpcl_benchmarks}. The full artifact test
+suite recorded \texttt{702
+passed in 89.48s}; the focused buyer-side evidence suite recorded \texttt{138
+passed in 31.92s}. The benchmarks use controlled local workloads. Redis-backed reservation is
+evaluated against a local Redis server where the benchmark name says Redis; the
+other reservation condition uses the artifact's in-memory store. Live external
+payment behavior is outside the deterministic benchmark bundle.
+
+The recorded host environment was Ubuntu 24.04.4 LTS on Linux 6.8.0, x86\_64,
+with 4 logical CPUs and 22 GiB RAM available. Product validation used
+\texttt{uv 0.11.7}; the public benchmark rerun used Python 3.12.3 and
+\texttt{omniclaw==0.0.8} from PyPI. Redis experiments used Redis 7.0.15. The
+manuscript was compiled with Tectonic 0.16.9.
+
+\begin{table}[H]
+\centering
+\scriptsize
+\begin{tabular}{@{}P{0.17\linewidth}P{0.40\linewidth}P{0.35\linewidth}@{}}
+\toprule
+Benchmark & Workload and configuration & Baseline or oracle \\
+\midrule
+Concurrency & Worker counts 10, 20, 50, and 100; memory and Redis reservation
+conditions. & Synthetic check-only approval is the negative control; oracle is
+overspend amount and accepted/rejected counts. \\
+Idempotency & Five equivalent retry attempts plus semantic-change controls. &
+Synthetic UUID-per-attempt retry is the negative control; oracle is duplicate
+local submissions to a simulated provider. \\
+Lifecycle & Enumeration over 49 state pairs. & Oracle is accepted versus
+rejected transition according to lifecycle validator. \\
+Trust policy & Ten controlled counterparty-policy cases. & Oracle is expected
+approve, hold, or block verdict for each configured input. \\
+Audit reconstruction & One controlled payment trace with required audit events. &
+Oracle is required event coverage, digest matching, and local tamper detection. \\
+Outcome unknown & Two mocked ambiguous-provider cases. & Oracle is external
+outcome-check state, replay block, and reservation handling. \\
+Overhead & 500 measured iterations per condition after 50 warmup iterations. &
+Oracle is descriptive local median, p95, p99, and mean latency. \\
+Failure injection & Four narrow local failure cases. & Oracle is conservative
+unresolved state, replay block, or manual recovery path. \\
+\bottomrule
+\end{tabular}
+\caption{Experimental setup summary. Raw record filenames are listed in
+Appendix~\ref{app:reproducibility}.}
+\label{tab:experimental-setup}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}P{0.19\linewidth}P{0.38\linewidth}P{0.33\linewidth}@{}}
+\toprule
+Stage & Main observation & Scope limit \\
+\midrule
+Concurrency & Synthetic check-only approval overspent; tested memory and Redis
+reservation paths did not overspend in the single-process asyncio benchmark. &
+Not multi-process, distributed, crash-recovery, or live-payment evidence. \\
+Idempotency & Equivalent transfer and x402 operations produced one local
+submission to a simulated provider while semantic changes remained distinct. &
+Not exactly-once external payment effects. \\
+Lifecycle & Lifecycle enumeration recorded zero accepted terminal-to-executable
+transitions. & Internal transition validator only, not external rail finality. \\
+Trust policy & The trust matrix produced expected approve, hold, and block
+outcomes for controlled inputs. & Not external identity truth, sanctions
+screening, or compliance. \\
+Audit reconstruction & Buyer-side audit records reconstructed the tested
+authorization chain and detected local hash-chain tampering. & Not independent
+tamper-evident audit storage. \\
+Outcome unknown & Mocked ambiguous outcomes moved the intent to the artifact's
+external outcome-check state and blocked immediate replay in the tested path. &
+Not authoritative external finality evidence or exactly-once payment effects. \\
+Overhead & Combined local controls had measured median and p95 latency in the
+local microbenchmark. & Not production or live payment-rail latency. \\
+Failure injection & Selected local corruptions and injected failures produced
+conservative unresolved/manual-recovery states. & Not automatic recovery or
+deployment-wide crash safety. \\
+\bottomrule
+\end{tabular}
+\caption{Evaluation summary. Each result is scoped to the artifact path,
+workload, and oracle recorded in the reproducibility notes.}
+\label{tab:evaluation-summary}
+\end{table}
+
+Figure~\ref{fig:concurrency-overspend} shows the negative-control result for
+concurrent budget checks. The synthetic check-only condition overspends as
+worker count increases, while the tested OmniClaw reservation paths record zero
+overspend in this single-process benchmark. Table~\ref{tab:experimental-setup}
+records the workload configuration, and the public benchmark table records
+success, rejection, exception, and counter-verification counts for each
+condition. Figure~\ref{fig:idempotency-duplicates}
+shows the local retry-identity comparison: the synthetic UUID-per-attempt
+condition creates duplicate local submissions to a simulated provider, while deterministic identity
+collapses equivalent retries in the local simulator.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/concurrency_overspend.pdf}
+\caption{Concurrent overspend benchmark with budget 100.00, payment amount
+6.00, worker counts 10, 20, 50, and 100, and five trials per condition. Bars
+show mean overspend across trials. This is a single-process asyncio
+authorization/reservation benchmark, not live payment, distributed deployment,
+or crash-recovery evidence.}
+\label{fig:concurrency-overspend}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/idempotency_duplicate_submissions.pdf}
+\caption{Duplicate local submissions to a simulated provider across five retry
+attempts.
+The synthetic UUID-per-attempt condition is a negative control; deterministic
+identity collapses equivalent retries in the local simulator. This does not
+prove exactly-once external payment effects.}
+\label{fig:idempotency-duplicates}
+\end{figure}
+
+Figure~\ref{fig:lifecycle-matrix} summarizes the intent transition enumeration.
+Terminal states do not transition back to executable states in the recorded
+lifecycle validator run. Figure~\ref{fig:trust-policy-matrix} shows the local
+trust-policy decision matrix, where controlled trust inputs change automatic
+buyer-side policy outcomes.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/lifecycle_matrix.pdf}
+\caption{Payment-intent transition matrix using formal paper state labels. The
+raw implementation records use internal enum names; the result concerns the
+artifact's local lifecycle validator, not external payment-rail finality.}
+\label{fig:lifecycle-matrix}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/trust_policy_matrix.pdf}
+\caption{Trust-policy decision matrix for controlled local inputs. The figure
+does not validate external identity registries, sanctions screening, or
+regulatory compliance.}
+\label{fig:trust-policy-matrix}
+\end{figure}
+
+Table~\ref{tab:outcome-unknown} records the tested unknown-outcome checks.
+Figure~\ref{fig:overhead-p95} reports descriptive local microbenchmark latency
+for control-layer operations; it excludes network, provider, paid API endpoint,
+and external payment finalization latency.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Check & Expected & Observed \\
+\midrule
+Unknown recorded & pass & pass \\
+Immediate replay blocked & pass & pass \\
+No duplicate router attempt & pass & pass \\
+\bottomrule
+\end{tabular}
+\caption{Outcome-unknown replay checks under mocked provider ambiguity. The
+result supports replay blocking in the tested path, not authoritative external
+finality evidence or exactly-once payment effects.}
+\label{tab:outcome-unknown}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/overhead_p95_latency.pdf}
+\caption{Local control-plane p95 latency by condition, with 500 measured
+iterations after 50 warmup iterations per condition. Values are descriptive for
+the recorded machine and run and should not be read as production or live
+payment-rail latency.}
+\label{fig:overhead-p95}
+\end{figure}
+
+The strongest recorded results are that the tested reservation paths avoided
+overspend where a synthetic check-only baseline overspent; deterministic identity
+reduced duplicate local submissions to a simulated provider in a retry simulator; terminal
+states did not transition back to executable states in lifecycle enumeration;
+trust policy produced the expected local verdicts; buyer-side audit records
+reconstructed the tested authorization chain; ambiguous external outcomes
+blocked immediate replay in the tested path; and narrow failure injection showed
+conservative unresolved states requiring manual recovery rather than silent
+unsafe continuation.
+
+These results support artifact-backed claims about the tested buyer-side control
+paths. They do not prove exactly-once external payment effects, universal
+payment finality, external payment-service correctness, regulatory compliance,
+independent tamper-evident audit, or deployment-wide crash recovery.
+
+\FloatBarrier
+
+\section{Related Work}
+
+Some payment APIs already expose stateful payment abstractions rather than
+treating every payment request as an isolated call. Stripe's Payment Intents API
+models payment progress through explicit lifecycle status and additional
+authentication states~\cite{stripe_payment_intents}. Stripe also documents
+idempotency keys as a mechanism for binding retries to an operation identity and
+rejecting mismatched parameter reuse~\cite{stripe_idempotent_requests}. These
+examples motivate explicit state and retry identity as practical payment
+engineering concerns.
+
+Machine-readable payment requirements are relevant as agents interact with paid
+APIs and services. The x402 protocol uses HTTP 402 responses to return payment
+requirements to clients or agents~\cite{x402_http_402}. Circle Gateway is
+relevant as one external balance source for Gateway-backed x402 execution
+because it exposes a unified USDC balance across supported
+chains~\cite{circle_gateway_docs}. AP2 is related work in agentic commerce and
+payment authorization; its specification defines role responsibilities and
+artifacts such as mandates, receipts, and verification data for agent-mediated
+payment flows~\cite{ap2_specification}. OmniClaw does not implement AP2 in the
+artifact studied here.
+
+Recent arXiv work addresses complementary aspects of agentic payment
+security. Li et al.\ propose A402, which extends x402 with Atomic Service
+Channels to bind payments to service execution using TEE-assisted adaptor
+signatures~\cite{li2026a402}. Their focus is recipient-side atomicity and
+payment-to-execution binding across Bitcoin and Ethereum, which is
+orthogonal to the buyer-side authority control problem studied here.
+A paper on secure autonomous agent payments uses decentralized identifiers
+and onchain intent proofs to verify agent authorization~\cite{secure2025},
+addressing agent identity and delegation rather than the buyer-side policy
+control layer before execution. A red-teaming study of Google's Agent
+Payments Protocol identifies prompt injection vulnerabilities in
+AP2~\cite{whispers2026}, which independently motivates the FPCL threat
+model treating the agent runtime as not fully trusted. None of these works
+address the buyer-side policy control layer: the formal separation of agent
+payment intent from execution authority, atomic budget reservation under
+concurrency, and conservative handling of ambiguous external outcomes.
+
+The architecture follows classic security principles. Saltzer and Schroeder's
+least-privilege and complete-mediation principles motivate separating the agent
+runtime from unrestricted payment-execution authority~\cite{saltzer1975protection}.
+Lampson's protection work and Dennis and Van Horn's capability-oriented
+semantics provide older systems context for controlling which principals may
+exercise which authority~\cite{lampson1974protection,dennis1966semantics}. The
+reference-monitor line of work is also relevant: Anderson's planning study
+framed a trusted mediation mechanism as a component that checks access attempts
+against authorized relationships~\cite{anderson1972computer}. The FPCL is not a
+general operating-system reference monitor, but it uses the same basic design
+instinct in a narrower domain: do not let an untrusted actor exercise authority
+without mediation.
+
+This separation is also motivated by modern LLM and agentic-application risks.
+OWASP's 2025 guidance identifies prompt injection and excessive agency as
+recognized risk classes for LLM applications~\cite{owasp_llm_top10}. ToolEmu
+shows how tool-using language-model agents can fail in high-stakes scenarios,
+including failures with financial-loss consequences~\cite{ruan2024toolemu}.
+
+Budget enforcement is a concurrency problem as well as a policy problem.
+Database concurrency-control literature, including Kung and Robinson's work on
+optimistic methods, treats concurrent access and conflict handling as explicit
+correctness concerns~\cite{kung1981optimistic}. Weihl's work on
+commutativity-based control for abstract data types is relevant because payment
+budgets and reservations are typed shared objects whose operations have
+semantic constraints~\cite{weihl1988commutativity}. The reservation mechanism
+evaluated in this paper is not an implementation of either protocol, but it
+addresses the same broad class of risk: multiple concurrent operations
+competing for shared state.
+
+Agent identity and trust protocols are emerging independently from payment
+execution. ERC-8004, currently a Draft Ethereum Improvement Proposal, defines
+registries for agent identity, reputation, and validation, and treats payments
+as orthogonal to the trust protocol~\cite{erc8004}. Trust signals can be inputs
+to buyer-side policy, but they do not replace policy enforcement and do not
+prove universal trustworthiness.
+
+Audit reconstruction is necessary for buyer-side financial control because the
+operator should be able to reconstruct which agent requested a payment, which
+policy was evaluated, which authorization was granted, which route was used, and
+what external outcome was recorded. Secure audit logging is an established
+research topic; Schneier and Kelsey study stronger secure-log properties for
+forensic use~\cite{schneier1999secure}. The OmniClaw artifact evaluated here
+provides local audit reconstruction and local hash-chain verification, not
+independently tamper-evident audit storage.
+
+\section{Limitations}
+
+The paper's limitations are part of the contribution boundary. First, the
+artifact evidence is controlled-path evidence. It does not prove that a
+deployment has no bypass channel if operators expose direct spend-capable
+credentials to an agent runtime outside the FPCL.
+
+Second, reservation safety is evaluated under specific storage, locking,
+single-process benchmark, and failure-injection assumptions. Broader
+multi-process, crash-recovery, lock-expiry, and distributed deployment tests
+remain future work.
+
+Third, idempotency and unknown-outcome handling reduce unsafe replay risk in the
+tested paths but do not prove exactly-once external payment effects. External
+payment rails may delay, fail, or return ambiguous status.
+
+Fourth, trust-gated execution depends on the quality of supplied trust signals.
+The artifact tests local policy behavior; it does not prove universal identity
+truth, sanctions screening, regulatory compliance, or external registry
+correctness.
+
+Fifth, audit reconstruction and local hash-chain verification are not the same
+as independently tamper-evident audit storage. Stronger audit claims would
+require append-only storage, signatures, external anchoring, or equivalent
+deployment controls.
+
+Sixth, external payment-service behavior, external rail correctness, universal
+settlement finality, and legal compliance are outside the paper's contribution.
+
+\section{Conclusion}
+
+Autonomous payment capability creates a buyer-side authority-control problem:
+agents may need to initiate economic actions, but they should not hold
+unrestricted financial authority. This paper defines policy-constrained
+financial execution and proposes a Financial Policy Control Layer that mediates
+agent-requested payments through operator policy, intent state, authorization
+binding, reservation, retry identity, counterparty trust, route selection,
+external-outcome handling, and audit reconstruction.
+
+The OmniClaw artifact demonstrates that the model is implemented as code, tests,
+and deterministic benchmarks. The evidence supports bounded, artifact-specific
+claims about buyer-side control in the tested paths. The paper deliberately avoids stronger claims about exactly-once
+external payment effects, universal finality, external payment-service
+correctness, deployment-wide crash safety, regulatory compliance, or independently
+tamper-evident audit. Those limitations define the next research and engineering
+steps. They do not change the main point: autonomous payment execution should
+pass through a buyer-side financial policy control layer before funds move.
+
+\section*{Artifact and Data Availability}
+
+The evaluated implementation artifact is OmniClaw version 0.0.8, available as
+\texttt{omniclaw==0.0.8} on PyPI~\cite{omniclaw008}. The benchmark and
+reproducibility package is available in the public FPCL benchmark
+repository~\cite{fpcl_benchmarks}. It contains the benchmark scenarios, Docker
+Compose environment, raw records, processed tables, and figure-generation
+scripts used for this manuscript.
+
+\section*{Funding}
+
+No external funding was received for this work.
+
+\section*{Competing Interests}
+
+The author is the developer of the OmniClaw implementation artifact evaluated in
+this paper. The evaluation is therefore reported with explicit claim boundaries,
+negative controls, raw benchmark records, and reproducibility notes.
+
+\appendix
+
+\section{Claim/Evidence Matrix}
+
+Table~\ref{tab:claim-evidence} summarizes the manuscript claim boundary.
+
+\small
+\begin{longtable}{@{}P{0.07\linewidth}P{0.39\linewidth}P{0.22\linewidth}P{0.22\linewidth}@{}}
+\caption{Claim/evidence summary.}\label{tab:claim-evidence}\\
+\toprule
+ID & Claim & Status & Limitation \\
+\midrule
+\endfirsthead
+\toprule
+ID & Claim & Status & Limitation \\
+\midrule
+\endhead
+C1 & Agents should not hold unrestricted financial authority. & Design-backed &
+Does not prove deployment isolation or absence of bypass channels. \\
+C2 & Policy must be evaluated before execution through the controlled path. &
+Implemented and tested & Requires configured controls and controlled-path use. \\
+C3 & Payment intent state must be explicit. & Implemented and tested & External
+payment outcome state may differ from internal intent state. \\
+C4 & Terminal states should not return to executable states. & Implemented,
+tested, benchmarked & Does not prove every payment rail's external state is
+irreversible. \\
+C5 & Budget must be protected under concurrency. & Implemented, tested,
+benchmarked & Needs multi-process and broader failure-mode evaluation. \\
+C6 & Reservation state should fail closed on corruption. & Implemented, tested,
+failure-injected & Does not prove automatic recovery for every corrupt field. \\
+C7 & Idempotency should bind retries to business identity. & Implemented and
+tested locally & Not exactly-once external payment effects. \\
+C8 & Unknown outcome should not cause blind replay through the tested intent
+path. & Implemented and tested for current path & Not authoritative external
+finality evidence. \\
+C9 & Counterparty trust should affect buyer-side policy. & Implemented, tested,
+benchmarked & Trust signal quality depends on external sources. \\
+C10 & Audit should reconstruct authorization chain. & Implemented and tested
+locally & Not independently tamper-evident audit storage. \\
+C11 & Execution should be bound to covered approved parameters. & Implemented
+and tested for HMAC-bound snapshots & Not a separately signed cross-service
+authorization token. \\
+C12 & Route-aware buyer execution should distinguish Circle direct transfer,
+x402 exact, and x402 Gateway nanopayment. & Implemented and tested locally &
+Does not prove external payment-service correctness. \\
+\bottomrule
+\end{longtable}
+\normalsize
+
+\section{State Machine Summary}
+
+The lifecycle model partitions intent states into executable or pre-execution
+states, guarded resolution states, and terminal states. Executable or
+pre-execution states include \texttt{AwaitingConfirmation},
+\texttt{RequiresReview}, and \texttt{Processing}. The
+\texttt{ExternalOutcomeCheck} state is a nonterminal guarded resolution state:
+it may transition to local success or failure after resolution, but it is not a
+direct re-execution state. Terminal states include \texttt{Succeeded},
+\texttt{Failed}, and \texttt{Canceled}.
+The safety requirement is that terminal states must not transition back into
+executable or pre-execution states through the lifecycle validator. The recorded
+lifecycle enumeration covered 49 state pairs and observed zero accepted
+terminal-to-executable transitions.
+
+\section{Reproducibility Notes}
+\label{app:reproducibility}
+
+The reproducibility package is organized around repo-relative paths in the
+\href{https://github.com/omnirexflora-labs/fpcl-benchmarks/releases/tag/v0.1.0}{public
+benchmark repository release v0.1.0}. It installs \texttt{omniclaw==0.0.8} from
+PyPI and does not require the OmniClaw source repository. A Docker Compose path is provided so
+Redis-backed runs can be reproduced with one command:
+
+\begin{verbatim}
+docker compose up --build \
+  --abort-on-container-exit \
+  --exit-code-from benchmarks
+\end{verbatim}
+
+The product validation commands below were recorded for the OmniClaw artifact
+before packaging the public benchmark suite. They are product-side validation
+evidence, not commands reproduced by the benchmark repository:
+\begin{verbatim}
+uv run pytest -q
+uv run pytest tests/test_buyer_payment_control.py \
+  tests/test_intent_transitions.py tests/test_payment_concurrency.py \
+  tests/test_reservation_integrity.py tests/test_idempotency.py \
+  tests/test_x402_idempotency.py tests/test_trust_gate.py \
+  tests/test_trust_gate_integration.py \
+  tests/test_nanopayments_client.py \
+  tests/test_x402_sdk_adapter.py tests/test_redis_storage.py \
+  tests/test_storage_query.py -q
+\end{verbatim}
+
+The recorded observations were \texttt{702 passed in 89.48s} for the full
+suite and \texttt{138 passed in 31.92s} for the focused evidence suite.
+
+The raw benchmark records used in the evaluation are:
+\begin{itemize}[leftmargin=*]
+  \item \path{benchmarks/results/raw/concurrency_20260529T124036Z.json}
+  \item \path{benchmarks/results/raw/idempotency_retry_20260529T124106Z.json}
+  \item \path{benchmarks/results/raw/lifecycle_20260529T124118Z.json}
+  \item \path{benchmarks/results/raw/trust_policy_20260529T124127Z.json}
+  \item \path{benchmarks/results/raw/audit_reconstruction_20260529T124138Z.json}
+  \item \path{benchmarks/results/raw/outcome_unknown_20260529T124145Z.json}
+  \item \path{benchmarks/results/raw/overhead_20260529T124154Z.json}
+  \item \path{benchmarks/results/raw/failure_injection_20260529T124200Z.json}
+\end{itemize}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
